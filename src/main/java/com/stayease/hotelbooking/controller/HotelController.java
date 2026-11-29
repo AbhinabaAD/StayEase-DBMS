@@ -1,9 +1,8 @@
-
 package com.stayease.hotelbooking.controller;
 
 import com.stayease.hotelbooking.entity.Hotel;
 import com.stayease.hotelbooking.service.HotelService;
-
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.http.ResponseEntity;
 
@@ -35,8 +34,13 @@ public class HotelController {
     }
 
     @PostMapping
-    public Hotel createHotel(@Valid @RequestBody Hotel hotel) {
-        return hotelService.saveHotel(hotel);
+    public ResponseEntity<Hotel> createHotel(@Valid @RequestBody Hotel hotel) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(hotelService.saveHotel(hotel));
+    }
+
+    @PutMapping("/{id}")
+    public Hotel updateHotel(@PathVariable Integer id, @Valid @RequestBody Hotel hotel) {
+        return hotelService.updateHotel(id, hotel);
     }
 
     @DeleteMapping("/{id}")

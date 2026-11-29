@@ -1,7 +1,8 @@
 /* StayEase frontend - plain JavaScript, no libraries.
-   All data below is SAMPLE data. Later, replace it with fetch() calls to the backend. */
+   Every screen reads from and writes to the Spring Boot REST API (MySQL). No sample data. */
+"use strict";
 
-const API_BASE = "http://localhost:8080/api"; // used later when we connect the backend
+const API_BASE = "/api"; // same origin as the page served by Spring Boot (http://localhost:8080)
 
 /* ---------- 1. Icons (simple SVG paths) ---------- */
 const icons = {
@@ -24,270 +25,888 @@ const icons = {
 const icon = (name) =>
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${icons[name]}"/></svg>`;
 
-/* ---------- 2. Pages and sample data ---------- */
-// Each page: title, icon, column names, and rows (first column is the ID).
-const pages = {
+/* ---------- 2. Small helpers ---------- */
+const $ = (id) => document.getElementById(id);
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const pad = (n) => String(n).padStart(2, "0");
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// Accepts "2026-11-29", "2026-11-29T10:30:00", [2026,11,29,...] and returns a local Date (or null)
+function parseDate(v) {
+  if (v === null || v === undefined || v === "") return null;
+  if (Array.isArray(v)) return new Date(v[0], v[1] - 1, v[2], v[3] || 0, v[4] || 0, v[5] || 0);
+  const s = String(v);
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+  if (m) return new Date(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
+  const d = new Date(s);
+  return isNaN(d) ? null : d;
+}
+const isoDate = (v) => { const d = parseDate(v); return d ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` : ""; };
+const isoDateTime = (v) => { const d = parseDate(v); return d ? `${isoDate(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}` : ""; };
+const fmtDate = (v) => { const d = parseDate(v); return d ? `${pad(d.getDate())} ${MONTHS[d.getMonth()]} ${d.getFullYear()}` : "-"; };
+const fmtDateTime = (v) => { const d = parseDate(v); return d ? `${fmtDate(d)}, ${pad(d.getHours())}:${pad(d.getMinutes())}` : "-"; };
+const today = () => isoDate(new Date());
+const nowLocal = () => isoDateTime(new Date());
+const money = (v) =>
+  v === null || v === undefined || v === ""
+    ? "-"
+    : "₹" + Number(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const dash = (v) => (v === null || v === undefined || v === "" ? "-" : v);
+const num = (v) => (v === "" || v === null || v === undefined ? null : Number(v));
+
+// Status text -> badge colour
+const badgeColors = {
+  CONFIRMED: "green", COMPLETED: "blue", PENDING: "amber", CANCELLED: "red",
+  ACTIVE: "green", MAINTENANCE: "amber", INACTIVE: "red",
+  SUCCESS: "green", FAILED: "red", REFUNDED: "gray"
+};
+const badge = (v) => {
+  const key = String(v ?? "").toUpperCase();
+  return badgeColors[key] ? `<span class="badge ${badgeColors[key]}">${esc(v)}</span>` : esc(dash(v));
+};
+
+function toast(message, type = "success") {
+  const t = $("toast");
+  t.textContent = message;
+  t.className = "toast show" + (type === "error" ? " error" : "");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.remove("show"), type === "error" ? 4500 : 2600);
+}
+
+/* ---------- 3. API client ---------- */
+class ApiError extends Error {
+  constructor(message, status, errors) {
+    super(message);
+    this.status = status;
+    this.errors = errors || {};
+  }
+}
+
+async function api(path, options = {}) {
+  let res;
+  try {
+    res = await fetch(API_BASE + path, { headers: { "Content-Type": "application/json" }, ...options });
+  } catch (e) {
+    throw new ApiError("Cannot reach the server. Is the StayEase backend running?", 0);
+  }
+  const text = await res.text();
+  let body = null;
+  if (text) { try { body = JSON.parse(text); } catch (e) { body = null; } }
+  if (!res.ok) {
+    throw new ApiError((body && body.message) || `Request failed (${res.status})`, res.status, (body && body.errors) || {});
+  }
+  return body;
+}
+
+/* ---------- 4. Module definitions (all 12 modules) ----------
+   columns : table columns  { label, get(record) -> text, html(record) -> html (optional), cls }
+   fields  : form inputs    { key, label, type, required, max, min, step, options(ctx), dependsOn, serverKey, ... }
+   refs    : endpoints loaded for dropdowns when the form opens
+   toForm  : record -> initial form values        defaults : () -> initial values for "Add"
+   toPayload(values, record) : form values -> JSON sent to the API                              */
+const STATUS_OPTS = (list) => list.map((v) => ({ value: v, label: v }));
+const optionsFrom = (list, value, label) => (list || []).map((r) => ({ value: String(value(r)), label: label(r) }));
+
+const branchLabel = (b) => `${b.branchName}${b.hotel ? " — " + b.hotel.hotelName : ""}`;
+const bookingLabel = (b) =>
+  `#${b.bookingId} · ${b.customer ? b.customer.fullName : "?"} · ${b.branch ? b.branch.branchName : "?"} · ${fmtDate(b.checkInDate)} → ${fmtDate(b.checkOutDate)}`;
+const branchSelect = (key = "branchId") => ({
+  key, serverKey: "branch", label: "Hotel branch", type: "select", required: true,
+  options: ({ data }) => optionsFrom(data["/branches"], (b) => b.branchId, branchLabel)
+});
+
+const modules = {
   dashboard: { title: "Dashboard", icon: "dashboard" },
 
   customers: {
-    title: "Customers", icon: "users",
-    cols: ["ID", "Name", "Email", "Phone", "City", "Joined"],
-    rows: [
-      [1, "Aarav Mehta", "aarav@mail.com", "+91 98450 11223", "Bengaluru", "12 Jan 2026"],
-      [2, "Isha Kapoor", "isha.k@mail.com", "+91 99001 45678", "Mumbai", "03 Feb 2026"],
-      [3, "Daniel Brooks", "dbrooks@mail.com", "+44 7700 900123", "London", "21 Mar 2026"],
-      [4, "Sofia Rossi", "sofia.r@mail.com", "+39 333 456 7890", "Milan", "09 Apr 2026"],
-      [5, "Rohan Iyer", "rohan.i@mail.com", "+91 98860 77001", "Chennai", "30 May 2026"]
-    ]
+    title: "Customers", singular: "Customer", icon: "users", endpoint: "/customers",
+    id: (r) => r.customerId,
+    columns: [
+      { label: "ID", get: (r) => r.customerId, cls: "id" },
+      { label: "Name", get: (r) => r.fullName },
+      { label: "Email", get: (r) => r.email },
+      { label: "Phone", get: (r) => dash(r.phone) },
+      { label: "Joined", get: (r) => fmtDate(r.createdAt) }
+    ],
+    fields: [
+      { key: "fullName", label: "Full name", type: "text", required: true, max: 100 },
+      { key: "email", label: "Email", type: "email", required: true, max: 150 },
+      { key: "phone", label: "Phone", type: "text", required: true, max: 20 }
+    ],
+    toForm: (r) => ({ fullName: r.fullName, email: r.email, phone: r.phone }),
+    toPayload: (v) => ({ fullName: v.fullName, email: v.email, phone: v.phone })
   },
+
   hotels: {
-    title: "Hotels", icon: "hotel",
-    cols: ["ID", "Hotel", "City", "Stars", "Branches", "Status"],
-    rows: [
-      [1, "Aurum Grand", "Bengaluru", "5 Star", 4, "Active"],
-      [2, "The Velvet Crown", "Mumbai", "5 Star", 3, "Active"],
-      [3, "Lakeside Retreat", "Udaipur", "4 Star", 2, "Active"],
-      [4, "Harbor Light Inn", "Kochi", "3 Star", 2, "Renovation"],
-      [5, "Summit Palace", "Shimla", "4 Star", 1, "Inactive"]
-    ]
+    title: "Hotels", singular: "Hotel", icon: "hotel", endpoint: "/hotels",
+    id: (r) => r.hotelId,
+    columns: [
+      { label: "ID", get: (r) => r.hotelId, cls: "id" },
+      { label: "Hotel", get: (r) => r.hotelName },
+      { label: "Description", get: (r) => dash(r.description), cls: "wrap" }
+    ],
+    fields: [
+      { key: "hotelName", label: "Hotel name", type: "text", required: true, max: 100, full: true },
+      { key: "description", label: "Description", type: "textarea", max: 1000, full: true }
+    ],
+    toForm: (r) => ({ hotelName: r.hotelName, description: r.description }),
+    toPayload: (v) => ({ hotelName: v.hotelName, description: v.description || null })
   },
+
   branches: {
-    title: "Branches", icon: "pin",
-    cols: ["ID", "Branch", "Hotel", "City", "Manager", "Rooms", "Status"],
-    rows: [
-      [1, "MG Road", "Aurum Grand", "Bengaluru", "Kavya Rao", 120, "Active"],
-      [2, "Whitefield", "Aurum Grand", "Bengaluru", "Nikhil Shah", 85, "Active"],
-      [3, "Marine Drive", "The Velvet Crown", "Mumbai", "Anita Desai", 140, "Active"],
-      [4, "Fateh Sagar", "Lakeside Retreat", "Udaipur", "Vikram Singh", 60, "Active"],
-      [5, "Fort Kochi", "Harbor Light Inn", "Kochi", "Joseph Mathew", 45, "Renovation"]
-    ]
+    title: "Branches", singular: "Branch", icon: "pin", endpoint: "/branches",
+    refs: ["/hotels"],
+    id: (r) => r.branchId,
+    columns: [
+      { label: "ID", get: (r) => r.branchId, cls: "id" },
+      { label: "Branch", get: (r) => r.branchName },
+      { label: "Hotel", get: (r) => r.hotel ? r.hotel.hotelName : "-" },
+      { label: "Address", get: (r) => dash(r.address) },
+      { label: "City", get: (r) => dash(r.city) },
+      { label: "State", get: (r) => dash(r.state) },
+      { label: "Pincode", get: (r) => dash(r.pincode) },
+      { label: "Country", get: (r) => dash(r.country) },
+      { label: "Phone", get: (r) => dash(r.phone) }
+    ],
+    fields: [
+      { key: "hotelId", serverKey: "hotel", label: "Hotel", type: "select", required: true, full: true,
+        options: ({ data }) => optionsFrom(data["/hotels"], (h) => h.hotelId, (h) => h.hotelName) },
+      { key: "branchName", label: "Branch name", type: "text", required: true, max: 100, full: true },
+      { key: "address", label: "Address", type: "text", required: true, max: 255, full: true },
+      { key: "city", label: "City", type: "text", required: true, max: 100 },
+      { key: "state", label: "State", type: "text", required: true, max: 100 },
+      { key: "pincode", label: "Pincode", type: "text", required: true, max: 10 },
+      { key: "country", label: "Country", type: "text", required: true, max: 100 },
+      { key: "phone", label: "Phone", type: "text", max: 20 }
+    ],
+    defaults: () => ({ country: "India" }),
+    toForm: (r) => ({ hotelId: r.hotel ? r.hotel.hotelId : "", branchName: r.branchName, address: r.address, city: r.city,
+      state: r.state, pincode: r.pincode, country: r.country, phone: r.phone }),
+    toPayload: (v) => ({ hotel: { hotelId: num(v.hotelId) }, branchName: v.branchName, address: v.address, city: v.city,
+      state: v.state, pincode: v.pincode, country: v.country, phone: v.phone || null })
   },
+
   rooms: {
-    title: "Rooms", icon: "bed",
-    cols: ["ID", "Room No.", "Branch", "Type", "Price / Night", "Status"],
-    rows: [
-      [1, "101", "MG Road", "Deluxe", "₹6,500", "Available"],
-      [2, "204", "MG Road", "Suite", "₹12,000", "Occupied"],
-      [3, "310", "Marine Drive", "Presidential", "₹30,000", "Reserved"],
-      [4, "112", "Fateh Sagar", "Standard", "₹4,200", "Maintenance"],
-      [5, "208", "Whitefield", "Deluxe", "₹6,800", "Available"]
-    ]
+    title: "Rooms", singular: "Room", icon: "bed", endpoint: "/rooms",
+    refs: ["/branches", "/room-types"],
+    id: (r) => r.roomId,
+    columns: [
+      { label: "ID", get: (r) => r.roomId, cls: "id" },
+      { label: "Room No.", get: (r) => r.roomNumber },
+      { label: "Branch", get: (r) => r.branch ? r.branch.branchName : "-" },
+      { label: "Type", get: (r) => r.roomType ? r.roomType.typeName : "-" },
+      { label: "Capacity", get: (r) => r.roomType ? r.roomType.capacity : "-" },
+      { label: "Floor", get: (r) => dash(r.floor) },
+      { label: "Status", get: (r) => r.roomStatus, html: (r) => badge(r.roomStatus) }
+    ],
+    fields: [
+      branchSelect(),
+      { key: "roomNumber", label: "Room number", type: "text", required: true, max: 20 },
+      { key: "roomTypeId", serverKey: "roomType", label: "Room type", type: "select", required: true,
+        options: ({ data }) => optionsFrom(data["/room-types"], (t) => t.roomTypeId, (t) => `${t.typeName} (${t.capacity} guests)`) },
+      { key: "floor", label: "Floor", type: "number", min: 0, step: 1 },
+      { key: "roomStatus", label: "Status", type: "select", required: true, options: () => STATUS_OPTS(["ACTIVE", "MAINTENANCE", "INACTIVE"]) }
+    ],
+    defaults: () => ({ roomStatus: "ACTIVE" }),
+    toForm: (r) => ({ branchId: r.branch ? r.branch.branchId : "", roomNumber: r.roomNumber,
+      roomTypeId: r.roomType ? r.roomType.roomTypeId : "", floor: r.floor, roomStatus: r.roomStatus }),
+    toPayload: (v) => ({ branch: { branchId: num(v.branchId) }, roomNumber: v.roomNumber,
+      roomType: { roomTypeId: num(v.roomTypeId) }, floor: num(v.floor), roomStatus: v.roomStatus })
   },
+
   roomTypes: {
-    title: "Room Types", icon: "tag",
-    cols: ["ID", "Type", "Capacity", "Base Price", "Amenities"],
-    rows: [
-      [1, "Standard", "2 guests", "₹4,200", "Wi-Fi, TV, AC"],
-      [2, "Deluxe", "3 guests", "₹6,500", "Wi-Fi, Minibar, City view"],
-      [3, "Suite", "4 guests", "₹12,000", "Lounge, Bathtub, Butler"],
-      [4, "Presidential", "6 guests", "₹30,000", "Private pool, Dining room"]
-    ]
+    title: "Room Types", singular: "Room Type", icon: "tag", endpoint: "/room-types",
+    id: (r) => r.roomTypeId,
+    columns: [
+      { label: "ID", get: (r) => r.roomTypeId, cls: "id" },
+      { label: "Type", get: (r) => r.typeName },
+      { label: "Capacity", get: (r) => r.capacity },
+      { label: "Description", get: (r) => dash(r.description), cls: "wrap" }
+    ],
+    fields: [
+      { key: "typeName", label: "Type name", type: "text", required: true, max: 50 },
+      { key: "capacity", label: "Capacity (guests)", type: "number", required: true, min: 1, step: 1 },
+      { key: "description", label: "Description", type: "textarea", full: true }
+    ],
+    toForm: (r) => ({ typeName: r.typeName, capacity: r.capacity, description: r.description }),
+    toPayload: (v) => ({ typeName: v.typeName, capacity: num(v.capacity), description: v.description || null })
   },
+
   bookings: {
-    title: "Bookings", icon: "calendar",
-    cols: ["ID", "Customer", "Hotel", "Check-in", "Check-out", "Amount", "Status"],
-    rows: [
-      [1042, "Aarav Mehta", "Aurum Grand", "20 Nov 2026", "23 Nov 2026", "₹19,500", "Confirmed"],
-      [1043, "Isha Kapoor", "The Velvet Crown", "21 Nov 2026", "22 Nov 2026", "₹30,000", "Pending"],
-      [1044, "Daniel Brooks", "Lakeside Retreat", "18 Nov 2026", "21 Nov 2026", "₹36,000", "Checked-in"],
-      [1045, "Sofia Rossi", "Aurum Grand", "10 Nov 2026", "12 Nov 2026", "₹13,000", "Completed"],
-      [1046, "Rohan Iyer", "Harbor Light Inn", "25 Nov 2026", "27 Nov 2026", "₹8,400", "Cancelled"]
-    ]
+    title: "Bookings", singular: "Booking", icon: "calendar", endpoint: "/bookings",
+    refs: ["/customers", "/branches"],
+    id: (r) => r.bookingId,
+    columns: [
+      { label: "ID", get: (r) => r.bookingId, cls: "id" },
+      { label: "Customer", get: (r) => r.customer ? r.customer.fullName : "-" },
+      { label: "Branch", get: (r) => r.branch ? r.branch.branchName : "-" },
+      { label: "Booked on", get: (r) => fmtDate(r.bookingDate) },
+      { label: "Check-in", get: (r) => fmtDate(r.checkInDate) },
+      { label: "Check-out", get: (r) => fmtDate(r.checkOutDate) },
+      { label: "Status", get: (r) => r.bookingStatus, html: (r) => badge(r.bookingStatus) }
+    ],
+    fields: [
+      { key: "customerId", serverKey: "customer", label: "Customer", type: "select", required: true,
+        options: ({ data }) => optionsFrom(data["/customers"], (c) => c.customerId, (c) => `${c.fullName} (${c.email})`) },
+      branchSelect(),
+      { key: "checkInDate", label: "Check-in date", type: "date", required: true },
+      { key: "checkOutDate", label: "Check-out date", type: "date", required: true },
+      { key: "bookingStatus", label: "Status", type: "select", required: true, full: true,
+        options: () => STATUS_OPTS(["PENDING", "CONFIRMED", "CANCELLED", "COMPLETED"]) }
+    ],
+    defaults: () => ({ bookingStatus: "PENDING" }),
+    toForm: (r) => ({ customerId: r.customer ? r.customer.customerId : "", branchId: r.branch ? r.branch.branchId : "",
+      checkInDate: isoDate(r.checkInDate), checkOutDate: isoDate(r.checkOutDate), bookingStatus: r.bookingStatus }),
+    // Existing bookings may be edited (e.g. completed) without moving their past check-in date
+    validate: (v, record) => {
+      const errs = {};
+      if (v.checkInDate && v.checkOutDate && v.checkOutDate <= v.checkInDate) errs.checkOutDate = "Check-out date must be after check-in date";
+      const checkInChanged = !record || v.checkInDate !== isoDate(record.checkInDate);
+      if (v.checkInDate && checkInChanged && v.checkInDate < today()) errs.checkInDate = "Check-in date cannot be in the past";
+      return errs;
+    },
+    toPayload: (v, record) => ({
+      customer: { customerId: num(v.customerId) }, branch: { branchId: num(v.branchId) },
+      bookingDate: record && record.bookingDate ? isoDateTime(record.bookingDate) : nowLocal(),
+      checkInDate: v.checkInDate, checkOutDate: v.checkOutDate, bookingStatus: v.bookingStatus
+    })
   },
+
   allocations: {
-    title: "Room Allocations", icon: "key",
-    cols: ["ID", "Booking", "Room", "Guest", "Allocated On", "Status"],
-    rows: [
-      [1, "#1042", "101", "Aarav Mehta", "19 Nov 2026", "Allocated"],
-      [2, "#1044", "310", "Daniel Brooks", "18 Nov 2026", "Checked-in"],
-      [3, "#1045", "204", "Sofia Rossi", "10 Nov 2026", "Checked-out"],
-      [4, "#1043", "208", "Isha Kapoor", "19 Nov 2026", "Allocated"]
-    ]
+    title: "Room Allocations", singular: "Room Allocation", icon: "key", endpoint: "/booking-rooms",
+    refs: ["/bookings", "/rooms"],
+    id: (r) => `${r.booking.bookingId}/${r.room.roomId}`,
+    columns: [
+      { label: "Booking", get: (r) => `#${r.booking.bookingId}`, cls: "id" },
+      { label: "Guest", get: (r) => r.booking.customer ? r.booking.customer.fullName : "-" },
+      { label: "Branch", get: (r) => r.booking.branch ? r.booking.branch.branchName : "-" },
+      { label: "Stay", get: (r) => `${fmtDate(r.booking.checkInDate)} → ${fmtDate(r.booking.checkOutDate)}` },
+      { label: "Room", get: (r) => r.room.roomNumber },
+      { label: "Type", get: (r) => r.room.roomType ? r.room.roomType.typeName : "-" },
+      { label: "Rate / night", get: (r) => money(r.agreedRatePerNight) },
+      { label: "Booking status", get: (r) => r.booking.bookingStatus, html: (r) => badge(r.booking.bookingStatus) }
+    ],
+    fields: [
+      // Only pending/confirmed bookings are eligible; the room list follows the booking's branch
+      { key: "bookingId", serverKey: "booking", label: "Booking", type: "select", required: true, full: true, lockOnEdit: true,
+        options: ({ data, editing }) => optionsFrom(
+          (data["/bookings"] || []).filter((b) => editing || ["PENDING", "CONFIRMED"].includes(b.bookingStatus)),
+          (b) => b.bookingId, bookingLabel) },
+      { key: "roomId", serverKey: "room", label: "Room", type: "select", required: true, full: true, lockOnEdit: true,
+        dependsOn: ["bookingId"], emptyLabel: "Select a booking first",
+        options: ({ data, values, editing }) => {
+          const booking = (data["/bookings"] || []).find((b) => String(b.bookingId) === String(values.bookingId));
+          if (!booking) return [];
+          return optionsFrom(
+            (data["/rooms"] || []).filter((r) => r.branch && booking.branch && r.branch.branchId === booking.branch.branchId
+              && (editing || r.roomStatus === "ACTIVE")),
+            (r) => r.roomId, (r) => `${r.roomNumber} · ${r.roomType ? r.roomType.typeName : "-"} · floor ${dash(r.floor)} · ${r.roomStatus}`);
+        } },
+      { key: "agreedRatePerNight", label: "Agreed rate per night (₹)", type: "number", required: true, min: 0.01, step: 0.01, full: true }
+    ],
+    toForm: (r) => ({ bookingId: r.booking.bookingId, roomId: r.room.roomId, agreedRatePerNight: r.agreedRatePerNight }),
+    toPayload: (v) => ({ booking: { bookingId: num(v.bookingId) }, room: { roomId: num(v.roomId) }, agreedRatePerNight: num(v.agreedRatePerNight) })
   },
+
   payments: {
-    title: "Payments", icon: "card",
-    cols: ["ID", "Booking", "Method", "Amount", "Date", "Status"],
-    rows: [
-      [1, "#1042", "UPI", "₹19,500", "19 Nov 2026", "Paid"],
-      [2, "#1043", "Credit Card", "₹15,000", "19 Nov 2026", "Pending"],
-      [3, "#1044", "Credit Card", "₹36,000", "18 Nov 2026", "Paid"],
-      [4, "#1045", "Cash", "₹13,000", "12 Nov 2026", "Paid"],
-      [5, "#1046", "UPI", "₹8,400", "15 Nov 2026", "Refunded"]
-    ]
+    title: "Payments", singular: "Payment", icon: "card", endpoint: "/payments",
+    refs: ["/bookings"],
+    id: (r) => r.paymentId,
+    columns: [
+      { label: "ID", get: (r) => r.paymentId, cls: "id" },
+      { label: "Booking", get: (r) => r.booking ? `#${r.booking.bookingId}` : "-" },
+      { label: "Method", get: (r) => dash(r.paymentMethod) },
+      { label: "Amount", get: (r) => money(r.amount) },
+      { label: "Date", get: (r) => fmtDateTime(r.paymentDate) },
+      { label: "Reference", get: (r) => dash(r.transactionReference) },
+      { label: "Status", get: (r) => r.paymentStatus, html: (r) => badge(r.paymentStatus) }
+    ],
+    fields: [
+      { key: "bookingId", serverKey: "booking", label: "Booking", type: "select", required: true, full: true,
+        options: ({ data }) => optionsFrom(data["/bookings"], (b) => b.bookingId, bookingLabel) },
+      { key: "amount", label: "Amount (₹)", type: "number", required: true, min: 0.01, step: 0.01 },
+      { key: "paymentDate", label: "Payment date & time", type: "datetime-local", required: true },
+      { key: "paymentMethod", label: "Method", type: "select", required: true, options: () => STATUS_OPTS(["CASH", "CARD", "UPI", "NET_BANKING"]) },
+      { key: "paymentStatus", label: "Status", type: "select", required: true, options: () => STATUS_OPTS(["PENDING", "SUCCESS", "FAILED", "REFUNDED"]) },
+      { key: "transactionReference", label: "Transaction reference", type: "text", max: 100, full: true }
+    ],
+    defaults: () => ({ paymentDate: nowLocal().slice(0, 16), paymentStatus: "PENDING" }),
+    toForm: (r) => ({ bookingId: r.booking ? r.booking.bookingId : "", amount: r.amount,
+      paymentDate: isoDateTime(r.paymentDate).slice(0, 16), paymentMethod: r.paymentMethod,
+      paymentStatus: r.paymentStatus, transactionReference: r.transactionReference }),
+    toPayload: (v) => ({ booking: { bookingId: num(v.bookingId) }, amount: num(v.amount),
+      paymentDate: v.paymentDate.length === 16 ? v.paymentDate + ":00" : v.paymentDate,
+      paymentMethod: v.paymentMethod, paymentStatus: v.paymentStatus, transactionReference: v.transactionReference || null })
   },
+
   employees: {
-    title: "Employees", icon: "briefcase",
-    cols: ["ID", "Name", "Role", "Branch", "Phone", "Status"],
-    rows: [
-      [1, "Kavya Rao", "General Manager", "MG Road", "+91 98450 20001", "Active"],
-      [2, "Anita Desai", "General Manager", "Marine Drive", "+91 98450 20002", "Active"],
-      [3, "Sameer Khan", "Receptionist", "Whitefield", "+91 98450 20003", "On Leave"],
-      [4, "Priya Nair", "Housekeeping Lead", "Fort Kochi", "+91 98450 20004", "Active"],
-      [5, "Leo Fernandes", "Chef", "MG Road", "+91 98450 20005", "Active"]
-    ]
+    title: "Employees", singular: "Employee", icon: "briefcase", endpoint: "/employees",
+    refs: ["/branches"],
+    id: (r) => r.employeeId,
+    columns: [
+      { label: "ID", get: (r) => r.employeeId, cls: "id" },
+      { label: "Name", get: (r) => r.fullName },
+      { label: "Designation", get: (r) => dash(r.designation) },
+      { label: "Branch", get: (r) => r.branch ? r.branch.branchName : "-" },
+      { label: "Email", get: (r) => r.email },
+      { label: "Phone", get: (r) => dash(r.phone) },
+      { label: "Hired", get: (r) => fmtDate(r.hireDate) }
+    ],
+    fields: [
+      { key: "fullName", label: "Full name", type: "text", required: true, max: 100 },
+      branchSelect(),
+      { key: "email", label: "Email", type: "email", required: true, max: 150 },
+      { key: "phone", label: "Phone", type: "text", required: true, max: 20 },
+      { key: "designation", label: "Designation", type: "text", required: true, max: 100 },
+      { key: "hireDate", label: "Hire date", type: "date", required: true }
+    ],
+    toForm: (r) => ({ fullName: r.fullName, branchId: r.branch ? r.branch.branchId : "", email: r.email, phone: r.phone,
+      designation: r.designation, hireDate: isoDate(r.hireDate) }),
+    toPayload: (v) => ({ branch: { branchId: num(v.branchId) }, fullName: v.fullName, email: v.email, phone: v.phone,
+      designation: v.designation, hireDate: v.hireDate })
   },
+
   services: {
-    title: "Services", icon: "coffee",
-    cols: ["ID", "Service", "Category", "Price", "Availability"],
-    rows: [
-      [1, "Airport Pickup", "Transport", "₹1,800", "Available"],
-      [2, "Spa Session", "Wellness", "₹3,500", "Available"],
-      [3, "Breakfast Buffet", "Dining", "₹750", "Available"],
-      [4, "Laundry", "Housekeeping", "₹400", "Available"],
-      [5, "Rooftop Dinner", "Dining", "₹5,200", "Unavailable"]
-    ]
+    title: "Services", singular: "Service", icon: "coffee", endpoint: "/services",
+    refs: ["/branches"],
+    id: (r) => r.serviceId,
+    columns: [
+      { label: "ID", get: (r) => r.serviceId, cls: "id" },
+      { label: "Service", get: (r) => r.serviceName },
+      { label: "Branch", get: (r) => r.branch ? r.branch.branchName : "-" },
+      { label: "Price", get: (r) => money(r.servicePrice) },
+      { label: "Description", get: (r) => dash(r.description), cls: "wrap" }
+    ],
+    fields: [
+      branchSelect(),
+      { key: "serviceName", label: "Service name", type: "text", required: true, max: 100 },
+      { key: "servicePrice", label: "Price (₹)", type: "number", required: true, min: 0, step: 0.01, full: true },
+      { key: "description", label: "Description", type: "textarea", full: true }
+    ],
+    toForm: (r) => ({ branchId: r.branch ? r.branch.branchId : "", serviceName: r.serviceName,
+      servicePrice: r.servicePrice, description: r.description }),
+    toPayload: (v) => ({ branch: { branchId: num(v.branchId) }, serviceName: v.serviceName,
+      servicePrice: num(v.servicePrice), description: v.description || null })
   },
+
   bookingServices: {
-    title: "Booking Services", icon: "list",
-    cols: ["ID", "Booking", "Service", "Qty", "Total", "Status"],
-    rows: [
-      [1, "#1042", "Airport Pickup", 1, "₹1,800", "Delivered"],
-      [2, "#1044", "Spa Session", 2, "₹7,000", "Delivered"],
-      [3, "#1043", "Rooftop Dinner", 1, "₹5,200", "Pending"],
-      [4, "#1045", "Breakfast Buffet", 4, "₹3,000", "Delivered"]
-    ]
+    title: "Booking Services", singular: "Booking Service", icon: "list", endpoint: "/booking-services",
+    refs: ["/bookings", "/services"],
+    id: (r) => r.bookingServiceId,
+    columns: [
+      { label: "ID", get: (r) => r.bookingServiceId, cls: "id" },
+      { label: "Booking", get: (r) => r.booking ? `#${r.booking.bookingId}` : "-" },
+      { label: "Guest", get: (r) => r.booking && r.booking.customer ? r.booking.customer.fullName : "-" },
+      { label: "Service", get: (r) => r.service ? r.service.serviceName : "-" },
+      { label: "Date", get: (r) => fmtDate(r.serviceDate) },
+      { label: "Qty", get: (r) => r.quantity },
+      { label: "Unit price", get: (r) => money(r.unitPrice) },
+      { label: "Total", get: (r) => money(Number(r.quantity) * Number(r.unitPrice)) }
+    ],
+    fields: [
+      { key: "bookingId", serverKey: "booking", label: "Booking", type: "select", required: true, full: true,
+        options: ({ data }) => optionsFrom(data["/bookings"], (b) => b.bookingId, bookingLabel) },
+      // Services are offered per branch, so the list follows the booking's branch
+      { key: "serviceId", serverKey: "service", label: "Service", type: "select", required: true, full: true,
+        dependsOn: ["bookingId"], emptyLabel: "Select a booking first",
+        options: ({ data, values }) => {
+          const booking = (data["/bookings"] || []).find((b) => String(b.bookingId) === String(values.bookingId));
+          if (!booking) return [];
+          return optionsFrom(
+            (data["/services"] || []).filter((s) => s.branch && booking.branch && s.branch.branchId === booking.branch.branchId),
+            (s) => s.serviceId, (s) => `${s.serviceName} (${money(s.servicePrice)})`);
+        },
+        // Pre-fill the unit price from the chosen service
+        afterChange: ({ data, values, setValue }) => {
+          const service = (data["/services"] || []).find((s) => String(s.serviceId) === String(values.serviceId));
+          if (service) setValue("unitPrice", service.servicePrice);
+        } },
+      { key: "serviceDate", label: "Service date", type: "date", required: true },
+      { key: "quantity", label: "Quantity", type: "number", required: true, min: 1, step: 1 },
+      { key: "unitPrice", label: "Unit price (₹)", type: "number", required: true, min: 0, step: 0.01, full: true }
+    ],
+    defaults: () => ({ serviceDate: today(), quantity: 1 }),
+    toForm: (r) => ({ bookingId: r.booking ? r.booking.bookingId : "", serviceId: r.service ? r.service.serviceId : "",
+      serviceDate: isoDate(r.serviceDate), quantity: r.quantity, unitPrice: r.unitPrice }),
+    toPayload: (v) => ({ booking: { bookingId: num(v.bookingId) }, service: { serviceId: num(v.serviceId) },
+      serviceDate: v.serviceDate, quantity: num(v.quantity), unitPrice: num(v.unitPrice) })
   },
+
   reviews: {
-    title: "Reviews", icon: "star",
-    cols: ["ID", "Guest", "Hotel", "Rating", "Comment", "Date"],
-    rows: [
-      [1, "Sofia Rossi", "Aurum Grand", "★★★★★", "Spotless rooms and warm staff.", "13 Nov 2026"],
-      [2, "Daniel Brooks", "Lakeside Retreat", "★★★★☆", "Beautiful view, slow check-in.", "17 Nov 2026"],
-      [3, "Aarav Mehta", "The Velvet Crown", "★★★★★", "Best suite I have stayed in.", "02 Nov 2026"],
-      [4, "Rohan Iyer", "Harbor Light Inn", "★★★☆☆", "Good location, noisy at night.", "28 Oct 2026"]
-    ]
+    title: "Reviews", singular: "Review", icon: "star", endpoint: "/reviews",
+    refs: ["/bookings", "/reviews"],
+    id: (r) => r.reviewId,
+    columns: [
+      { label: "ID", get: (r) => r.reviewId, cls: "id" },
+      { label: "Booking", get: (r) => r.booking ? `#${r.booking.bookingId}` : "-" },
+      { label: "Guest", get: (r) => r.booking && r.booking.customer ? r.booking.customer.fullName : "-" },
+      { label: "Branch", get: (r) => r.booking && r.booking.branch ? r.booking.branch.branchName : "-" },
+      { label: "Rating", get: (r) => "★".repeat(r.rating) + "☆".repeat(5 - r.rating), cls: "stars" },
+      { label: "Comments", get: (r) => dash(r.comments), cls: "wrap" },
+      { label: "Date", get: (r) => fmtDate(r.reviewDate) }
+    ],
+    fields: [
+      // Each booking can have only one review
+      { key: "bookingId", serverKey: "booking", label: "Booking", type: "select", required: true, full: true,
+        options: ({ data, editing, values }) => {
+          const reviewed = new Set((data["/reviews"] || []).filter((r) => r.booking).map((r) => String(r.booking.bookingId)));
+          return optionsFrom(
+            (data["/bookings"] || []).filter((b) => !reviewed.has(String(b.bookingId)) || (editing && String(b.bookingId) === String(values.bookingId))),
+            (b) => b.bookingId, bookingLabel);
+        } },
+      { key: "rating", label: "Rating", type: "select", required: true,
+        options: () => [5, 4, 3, 2, 1].map((n) => ({ value: String(n), label: `${n} ${"★".repeat(n)}` })) },
+      { key: "reviewDate", label: "Review date", type: "date", required: true },
+      { key: "comments", label: "Comments", type: "textarea", max: 1000, full: true }
+    ],
+    defaults: () => ({ reviewDate: today() }),
+    toForm: (r) => ({ bookingId: r.booking ? r.booking.bookingId : "", rating: r.rating, reviewDate: isoDate(r.reviewDate), comments: r.comments }),
+    toPayload: (v) => ({ booking: { bookingId: num(v.bookingId) }, rating: num(v.rating), reviewDate: v.reviewDate, comments: v.comments || null })
   }
 };
 
-// Status text -> badge color
-const badgeColors = {
-  Confirmed: "green", Completed: "green", Paid: "green", Active: "green", Available: "green",
-  Delivered: "green", "Checked-out": "gray",
-  Pending: "amber", Reserved: "amber", Maintenance: "amber", Renovation: "amber",
-  "On Leave": "amber", Allocated: "amber",
-  Cancelled: "red", Refunded: "red", Inactive: "red", Unavailable: "red",
-  "Checked-in": "blue", Occupied: "blue"
-};
+modules.allocations.label = (r) => `room ${r.room.roomNumber} on booking #${r.booking.bookingId}`;
+const recordLabel = (m, r) => (m.label ? m.label(r) : `${m.singular} #${m.id(r)}`);
 
-/* ---------- 3. Small helpers ---------- */
-const $ = (id) => document.getElementById(id);
+/* ---------- 5. Navigation state ---------- */
+let navToken = 0; // lets slow responses from a previous page be ignored
+const current = { key: null, rows: [], shown: [], query: "" };
 
-function cell(value, colIndex) {
-  if (colIndex === 0) return `<td class="id">${value}</td>`;
-  if (badgeColors[value]) return `<td><span class="badge ${badgeColors[value]}">${value}</span></td>`;
-  if (String(value).startsWith("★")) return `<td class="stars">${value}</td>`;
-  return `<td>${value}</td>`;
+/* ---------- 6. Table pages ---------- */
+function rowText(m, r) {
+  return m.columns.map((c) => String(c.get(r))).join(" ").toLowerCase();
 }
 
-function tableHTML(cols, rows) {
-  if (!rows.length) return `<div class="empty">No records match your search.</div>`;
-  const head = cols.map((c) => `<th>${c}</th>`).join("");
-  const body = rows.map((r) => `<tr>${r.map(cell).join("")}</tr>`).join("");
+function tableHTML(m, rows) {
+  const head = m.columns.map((c) => `<th>${esc(c.label)}</th>`).join("") + `<th class="actions-h">Actions</th>`;
+  const body = rows.map((r, i) =>
+    `<tr>${m.columns.map((c) => `<td class="${c.cls || ""}">${c.html ? c.html(r) : esc(c.get(r))}</td>`).join("")}` +
+    `<td class="actions">` +
+    `<button class="btn-sm" data-act="edit" data-i="${i}">Edit</button>` +
+    `<button class="btn-sm danger" data-act="delete" data-i="${i}">Delete</button></td></tr>`
+  ).join("");
   return `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
-function toast(message) {
-  const t = $("toast");
-  t.textContent = message;
-  t.classList.add("show");
-  setTimeout(() => t.classList.remove("show"), 2200);
+function drawTable() {
+  const m = modules[current.key];
+  const box = $("tableBox");
+  if (!box) return;
+  const q = current.query.trim().toLowerCase();
+  current.shown = q ? current.rows.filter((r) => rowText(m, r).includes(q)) : current.rows;
+  $("recordCount").textContent = q ? `${current.shown.length} of ${current.rows.length} records` : `${current.rows.length} records`;
+  if (!current.rows.length) {
+    box.innerHTML = `<div class="empty">No ${esc(m.title.toLowerCase())} yet. Use “Add ${esc(m.singular)}” to create the first record.</div>`;
+  } else if (!current.shown.length) {
+    box.innerHTML = `<div class="empty">No records match your search.</div>`;
+  } else {
+    box.innerHTML = tableHTML(m, current.shown);
+  }
 }
 
-/* ---------- 4. Dashboard page ---------- */
-function renderDashboard() {
-  const stats = [
-    ["Customers", 1284, "users", "+8.2% this month", ""],
-    ["Hotels", 12, "hotel", "2 new this year", ""],
-    ["Branches", 38, "pin", "Across 9 cities", ""],
-    ["Rooms", 642, "bed", "71% occupied", ""],
-    ["Bookings", 3917, "calendar", "+12.5% this month", ""],
-    ["Payments", 482000, "card", "Collected this month", "₹"]
-  ];
-  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  const monthly = [42, 55, 48, 62, 70, 66, 78, 85, 74, 90, 96, 82];
-  const bookingStatus = [
-    ["Confirmed", 46, "var(--green)"],
-    ["Pending", 18, "var(--amber)"],
-    ["Completed", 28, "var(--blue)"],
-    ["Cancelled", 8, "var(--red)"]
-  ];
-  const roomStatus = [
-    ["Occupied", 71, "var(--gold)"],
-    ["Available", 19, "var(--green)"],
-    ["Reserved", 7, "var(--blue)"],
-    ["Maintenance", 3, "var(--amber)"]
-  ];
+async function loadTable(token) {
+  const m = modules[current.key];
+  const box = $("tableBox");
+  box.innerHTML = `<div class="loading"><span class="spinner"></span>Loading ${esc(m.title.toLowerCase())}…</div>`;
+  try {
+    const rows = await api(m.endpoint);
+    if (token !== undefined && token !== navToken) return;
+    current.rows = rows || [];
+    drawTable();
+  } catch (e) {
+    if (token !== undefined && token !== navToken) return;
+    box.innerHTML = `<div class="load-error">Could not load ${esc(m.title.toLowerCase())}: ${esc(e.message)}<br><button class="btn" id="retry">Try again</button></div>`;
+    $("retry").onclick = () => loadTable(navToken);
+  }
+}
 
-  // Donut chart is a CSS conic-gradient built from the numbers above
-  let start = 0;
-  const slices = bookingStatus.map(([, v, color]) => {
-    const part = `${color} ${start}% ${start + v}%`;
-    start += v;
-    return part;
+function renderTablePage(key) {
+  const m = modules[key];
+  current.key = key; current.rows = []; current.shown = []; current.query = "";
+  const topSearch = document.querySelector(".top-search input");
+  if (topSearch) topSearch.value = "";
+  $("view").innerHTML = `
+    <div class="page-head">
+      <label class="search">${icon("search")}<input id="search" type="text" placeholder="Search ${esc(m.title.toLowerCase())}" aria-label="Search ${esc(m.title)}"></label>
+      <span class="count-note" id="recordCount"></span>
+      <button class="btn gold" id="addBtn">${icon("plus")}Add ${esc(m.singular)}</button>
+    </div>
+    <div class="card table-card" id="tableBox"></div>`;
+  $("search").addEventListener("input", (e) => setQuery(e.target.value));
+  $("addBtn").addEventListener("click", () => openForm(key, null));
+  $("tableBox").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-act]");
+    if (!btn) return;
+    const record = current.shown[Number(btn.dataset.i)];
+    if (!record) return;
+    btn.dataset.act === "edit" ? openForm(key, record) : confirmDelete(key, record);
+  });
+  loadTable(navToken);
+}
+
+function setQuery(value) {
+  current.query = value;
+  const local = $("search");
+  if (local && local.value !== value) local.value = value;
+  const top = document.querySelector(".top-search input");
+  if (top && top.value !== value) top.value = value;
+  if (current.key && current.key !== "dashboard") drawTable();
+}
+
+/* ---------- 7. Add / Edit form ---------- */
+function showModal(html) {
+  $("modal").innerHTML = html;
+  $("modal").classList.add("show");
+}
+function closeModal() {
+  $("modal").classList.remove("show");
+  $("modal").innerHTML = "";
+}
+
+function optionsHTML(f, ctx, selected) {
+  const opts = f.options(ctx);
+  const placeholder = opts.length || !f.emptyLabel ? "Select…" : f.emptyLabel;
+  return `<option value="">${esc(placeholder)}</option>` +
+    opts.map((o) => `<option value="${esc(o.value)}"${String(o.value) === String(selected ?? "") ? " selected" : ""}>${esc(o.label)}</option>`).join("");
+}
+
+function fieldHTML(f, values, ctx) {
+  const id = "f_" + f.key;
+  const v = values[f.key] ?? "";
+  const disabled = f.lockOnEdit && ctx.editing ? " disabled" : "";
+  let control;
+  if (f.type === "select") {
+    control = `<select id="${id}" data-key="${f.key}"${disabled}>${optionsHTML(f, ctx, v)}</select>`;
+  } else if (f.type === "textarea") {
+    control = `<textarea id="${id}" data-key="${f.key}"${f.max ? ` maxlength="${f.max}"` : ""}>${esc(v)}</textarea>`;
+  } else {
+    const attrs = [
+      f.max && f.type !== "number" ? `maxlength="${f.max}"` : "",
+      f.min !== undefined ? `min="${f.min}"` : "",
+      f.step !== undefined ? `step="${f.step}"` : ""
+    ].join(" ");
+    control = `<input id="${id}" data-key="${f.key}" type="${f.type}" value="${esc(v)}" ${attrs}${disabled}>`;
+  }
+  return `<div class="field${f.full ? " full" : ""}" data-field="${f.key}">
+    <label for="${id}">${esc(f.label)}${f.required ? ' <span class="req">*</span>' : ""}</label>
+    ${control}<div class="err"></div></div>`;
+}
+
+function readValues(m) {
+  const values = {};
+  m.fields.forEach((f) => {
+    const el = $("f_" + f.key);
+    values[f.key] = el ? el.value : "";
+  });
+  return values;
+}
+
+function validateValues(m, values, record) {
+  const errs = {};
+  m.fields.forEach((f) => {
+    const v = String(values[f.key] ?? "").trim();
+    if (f.required && v === "") { errs[f.key] = `${f.label} is required`; return; }
+    if (v === "") return;
+    if (f.max && ["text", "email", "textarea"].includes(f.type) && v.length > f.max) errs[f.key] = `${f.label} cannot exceed ${f.max} characters`;
+    if (f.type === "email" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) errs[f.key] = "Enter a valid email address";
+    if (f.type === "number") {
+      const n = Number(v);
+      if (Number.isNaN(n)) errs[f.key] = `${f.label} must be a number`;
+      else if (f.min !== undefined && n < f.min) errs[f.key] = `${f.label} must be at least ${f.min}`;
+      else if (f.step === 1 && !Number.isInteger(n)) errs[f.key] = `${f.label} must be a whole number`;
+    }
+  });
+  if (m.validate) Object.assign(errs, m.validate(values, record));
+  return errs;
+}
+
+function showFieldErrors(errs) {
+  document.querySelectorAll("#modal .field").forEach((el) => {
+    el.classList.remove("invalid");
+    el.querySelector(".err").textContent = "";
+  });
+  Object.entries(errs).forEach(([key, msg]) => {
+    const el = document.querySelector(`#modal .field[data-field="${key}"]`);
+    if (el) { el.classList.add("invalid"); el.querySelector(".err").textContent = msg; }
+  });
+}
+
+async function openForm(key, record) {
+  const m = modules[key];
+  const editing = !!record;
+  const token = navToken;
+  showModal(`<div class="modal-box"><div class="loading"><span class="spinner"></span>Loading…</div></div>`);
+
+  // Dropdown data is fetched fresh each time so it matches the database
+  const data = {};
+  try {
+    const refs = m.refs || [];
+    const lists = await Promise.all(refs.map((p) => api(p)));
+    refs.forEach((p, i) => { data[p] = lists[i]; });
+  } catch (e) {
+    if (token === navToken) { closeModal(); toast(e.message, "error"); }
+    return;
+  }
+  if (token !== navToken) return; // user navigated away while the dropdown data was loading
+
+  const initial = editing ? m.toForm(record) : (m.defaults ? m.defaults() : {});
+  const ctx0 = { data, values: initial, editing };
+  showModal(`
+    <div class="modal-box wide">
+      <h3>${editing ? "Edit" : "Add"} ${esc(m.singular)}</h3>
+      <div id="formError"></div>
+      <form id="crudForm" novalidate>
+        <div class="form-grid">${m.fields.map((f) => fieldHTML(f, initial, ctx0)).join("")}</div>
+        <div class="modal-actions">
+          <button type="button" class="btn" id="cancel">Cancel</button>
+          <button type="submit" class="btn gold" id="save" style="margin-left:0">${editing ? "Save changes" : "Add " + esc(m.singular)}</button>
+        </div>
+      </form>
+    </div>`);
+
+  const form = $("crudForm");
+  $("cancel").onclick = closeModal;
+  const first = form.querySelector("input:not([disabled]), select:not([disabled]), textarea");
+  if (first) first.focus();
+
+  // Dependent dropdowns (e.g. rooms of the selected booking's branch) and auto-filled values
+  const setValue = (k, v) => { const el = $("f_" + k); if (el) el.value = v ?? ""; };
+  form.addEventListener("change", (e) => {
+    const changedKey = e.target.dataset.key;
+    if (!changedKey) return;
+    const values = readValues(m);
+    m.fields.filter((f) => f.dependsOn && f.dependsOn.includes(changedKey)).forEach((f) => {
+      const el = $("f_" + f.key);
+      el.innerHTML = optionsHTML(f, { data, values, editing }, el.value);
+    });
+    const changed = m.fields.find((f) => f.key === changedKey);
+    if (changed && changed.afterChange) changed.afterChange({ data, values: readValues(m), setValue });
   });
 
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const values = readValues(m);
+    const errs = validateValues(m, values, record);
+    $("formError").innerHTML = "";
+    showFieldErrors(errs);
+    if (Object.keys(errs).length) {
+      const bad = document.querySelector("#modal .field.invalid input, #modal .field.invalid select, #modal .field.invalid textarea");
+      if (bad) bad.focus();
+      return;
+    }
+    const save = $("save");
+    const label = save.textContent;
+    save.disabled = true;
+    save.textContent = "Saving…";
+    try {
+      const body = JSON.stringify(m.toPayload(values, record));
+      if (editing) await api(`${m.endpoint}/${m.id(record)}`, { method: "PUT", body });
+      else await api(m.endpoint, { method: "POST", body });
+      closeModal();
+      toast(`${m.singular} ${editing ? "updated" : "added"} successfully`);
+      if (current.key === key) await loadTable(navToken);
+    } catch (e) {
+      save.disabled = false;
+      save.textContent = label;
+      // Map server-side field errors onto the form, show the message in a banner
+      const mapped = {};
+      Object.entries(e.errors || {}).forEach(([serverKey, msg]) => {
+        const f = m.fields.find((x) => (x.serverKey || x.key) === serverKey);
+        if (f) mapped[f.key] = msg;
+      });
+      showFieldErrors(mapped);
+      $("formError").innerHTML = `<div class="modal-error">${esc(e.message)}</div>`;
+    }
+  });
+}
+
+/* ---------- 8. Delete with confirmation ---------- */
+function confirmDelete(key, record) {
+  const m = modules[key];
+  showModal(`
+    <div class="modal-box">
+      <h3>Delete ${esc(m.singular)}</h3>
+      <p class="confirm-text">Are you sure you want to delete <b>${esc(recordLabel(m, record))}</b>? This cannot be undone.</p>
+      <div class="modal-actions">
+        <button class="btn" id="cancel">Cancel</button>
+        <button class="btn danger" id="confirm">Delete</button>
+      </div>
+    </div>`);
+  $("cancel").onclick = closeModal;
+  $("confirm").focus();
+  $("confirm").onclick = async () => {
+    const btn = $("confirm");
+    btn.disabled = true;
+    btn.textContent = "Deleting…";
+    try {
+      await api(`${m.endpoint}/${m.id(record)}`, { method: "DELETE" });
+      closeModal();
+      toast(`${m.singular} deleted`);
+      if (current.key === key) await loadTable(navToken);
+    } catch (e) {
+      closeModal();
+      toast(e.message, "error");
+    }
+  };
+}
+
+$("modal").addEventListener("click", (e) => { if (e.target.id === "modal") closeModal(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+
+/* ---------- 9. Dashboard (live numbers from the API) ---------- */
+async function renderDashboard(token) {
+  current.key = "dashboard";
+  $("view").innerHTML = `<div class="card"><div class="loading"><span class="spinner"></span>Loading dashboard…</div></div>`;
+
+  const sources = {
+    customers: "/customers", hotels: "/hotels", branches: "/branches", rooms: "/rooms",
+    bookings: "/bookings", allocations: "/booking-rooms", payments: "/payments"
+  };
+  const keys = Object.keys(sources);
+  const results = await Promise.allSettled(keys.map((k) => api(sources[k])));
+  if (token !== navToken) return;
+
+  const d = {};
+  const failed = [];
+  results.forEach((r, i) => { if (r.status === "fulfilled") d[keys[i]] = r.value || []; else failed.push(sources[keys[i]]); });
+  const count = (k) => (d[k] ? d[k].length : null);
+  const t = today();
+  const ACTIVE = ["PENDING", "CONFIRMED"];
+
+  // "Allocated today" = rooms attached to a pending/confirmed booking whose stay includes today.
+  // The schema has no check-in/check-out events, so true "occupied" cannot be known.
+  let allocated = null, available = null, maintenance = null, inactive = null, activeRooms = null;
+  if (d.rooms && d.allocations) {
+    const ids = new Set(d.allocations
+      .filter((a) => ACTIVE.includes(a.booking.bookingStatus) && isoDate(a.booking.checkInDate) <= t && t < isoDate(a.booking.checkOutDate))
+      .map((a) => a.room.roomId));
+    allocated = d.rooms.filter((r) => ids.has(r.roomId)).length;
+    available = d.rooms.filter((r) => r.roomStatus === "ACTIVE" && !ids.has(r.roomId)).length;
+    maintenance = d.rooms.filter((r) => r.roomStatus === "MAINTENANCE" && !ids.has(r.roomId)).length;
+    inactive = d.rooms.filter((r) => r.roomStatus === "INACTIVE" && !ids.has(r.roomId)).length;
+  }
+  if (d.rooms) activeRooms = d.rooms.filter((r) => r.roomStatus === "ACTIVE").length;
+
+  const byStatus = (s) => (d.bookings ? d.bookings.filter((b) => b.bookingStatus === s).length : null);
+  const collected = d.payments
+    ? d.payments.filter((p) => p.paymentStatus === "SUCCESS").reduce((sum, p) => sum + Number(p.amount || 0), 0)
+    : null;
+
+  const stats = [
+    ["Customers", count("customers"), "users", "Registered customers"],
+    ["Hotels", count("hotels"), "hotel", "Hotel brands"],
+    ["Branches", count("branches"), "pin", "Across all hotels"],
+    ["Rooms", count("rooms"), "bed", activeRooms === null ? "" : `${activeRooms} active`],
+    ["Available rooms", available, "bed", "Active and not allocated today"],
+    ["Allocated rooms", allocated, "key", "On a pending/confirmed stay today"],
+    ["Bookings", count("bookings"), "calendar", "All statuses"],
+    ["Pending", byStatus("PENDING"), "calendar", "Awaiting confirmation"],
+    ["Confirmed", byStatus("CONFIRMED"), "calendar", "Confirmed bookings"],
+    ["Completed", byStatus("COMPLETED"), "calendar", "Finished stays"],
+    ["Payments collected", collected, "card", "Sum of SUCCESS payments", "₹", 2]
+  ];
+
+  // Bookings per check-in month (last 6 months, real data)
+  const now = new Date();
+  const monthsList = [];
+  for (let i = 5; i >= 0; i--) {
+    const dt = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    monthsList.push({ label: MONTHS[dt.getMonth()], y: dt.getFullYear(), m: dt.getMonth(), n: 0 });
+  }
+  if (d.bookings) {
+    d.bookings.forEach((b) => {
+      const dt = parseDate(b.checkInDate);
+      const slot = dt && monthsList.find((x) => x.y === dt.getFullYear() && x.m === dt.getMonth());
+      if (slot) slot.n++;
+    });
+  }
+  const maxMonth = Math.max(1, ...monthsList.map((x) => x.n));
+
+  // Booking status donut
+  const statusDefs = [["Confirmed", "CONFIRMED", "var(--green)"], ["Pending", "PENDING", "var(--amber)"],
+    ["Completed", "COMPLETED", "var(--blue)"], ["Cancelled", "CANCELLED", "var(--red)"]];
+  const totalBookings = count("bookings");
+  let donutBg = "var(--panel-2)";
+  if (totalBookings) {
+    let start = 0;
+    donutBg = `conic-gradient(${statusDefs.map(([, s, c]) => {
+      const pct = (byStatus(s) / totalBookings) * 100;
+      const part = `${c} ${start}% ${start + pct}%`;
+      start += pct;
+      return part;
+    }).join(",")})`;
+  }
+
+  const totalRooms = count("rooms");
+  const roomMeters = totalRooms === null || allocated === null ? [] : [
+    ["Allocated today", allocated, "var(--gold)"], ["Available today", available, "var(--green)"],
+    ["Maintenance", maintenance, "var(--amber)"], ["Inactive", inactive, "var(--red)"]
+  ];
+  const pctOf = (n, total) => (total ? Math.round((n / total) * 100) : 0);
+
+  const recent = d.bookings ? [...d.bookings].sort((a, b) => b.bookingId - a.bookingId).slice(0, 5) : null;
+  const recentHTML = recent === null
+    ? `<div class="empty">Recent bookings are unavailable (API error).</div>`
+    : !recent.length
+      ? `<div class="empty">No bookings yet.</div>`
+      : `<table><thead><tr><th>ID</th><th>Customer</th><th>Branch</th><th>Check-in</th><th>Status</th></tr></thead><tbody>${
+        recent.map((b) => `<tr><td class="id">${b.bookingId}</td><td>${esc(b.customer ? b.customer.fullName : "-")}</td>` +
+          `<td>${esc(b.branch ? b.branch.branchName : "-")}</td><td>${esc(fmtDate(b.checkInDate))}</td><td>${badge(b.bookingStatus)}</td></tr>`).join("")
+      }</tbody></table>`;
+
   $("view").innerHTML = `
+    ${failed.length ? `<div class="notice">Some figures could not be loaded and are shown as “—”: ${esc(failed.join(", "))}</div>` : ""}
     <section class="stats">
-      ${stats.map(([name, num, ic, note, prefix]) => `
+      ${stats.map(([name, value, ic, note, prefix = "", decimals = 0]) => `
         <div class="card stat">
           <div class="ico">${icon(ic)}</div>
-          <div class="num" data-count="${num}" data-prefix="${prefix}">0</div>
-          <div class="name">${name}</div>
-          <div class="trend">${note}</div>
+          ${value === null
+            ? `<div class="num">—</div>`
+            : `<div class="num" data-count="${value}" data-prefix="${prefix}" data-decimals="${decimals}">0</div>`}
+          <div class="name">${esc(name)}</div>
+          <div class="trend">${esc(value === null ? "Unavailable" : note)}</div>
         </div>`).join("")}
     </section>
-
     <section class="grid-2">
       <div class="card">
-        <h3>Bookings per month</h3>
-        <p class="sub">Sample data for 2026</p>
-        <div class="bars">
-          ${monthly.map((v, i) => `
-            <div class="bar-col">
-              <div class="bar" style="height:${v}%; animation-delay:${i * 60}ms" title="${v} bookings"></div>
-              <span>${months[i]}</span>
-            </div>`).join("")}
-        </div>
+        <h3>Bookings by check-in month</h3>
+        <p class="sub">Last 6 months, from your bookings</p>
+        ${d.bookings ? `<div class="bars">${monthsList.map((x, i) => `
+          <div class="bar-col">
+            <div class="bar" style="height:${x.n ? Math.max(4, (x.n / maxMonth) * 100) : 1}%; animation-delay:${i * 60}ms" title="${x.n} bookings"></div>
+            <span>${x.label}</span>
+          </div>`).join("")}</div>` : `<div class="empty">Unavailable (API error)</div>`}
       </div>
-
       <div class="card">
         <h3>Booking status</h3>
         <p class="sub">Share of all bookings</p>
+        ${totalBookings === null ? `<div class="empty">Unavailable (API error)</div>` : `
         <div class="donut-wrap">
-          <div class="donut" data-total="3,917" style="background:conic-gradient(${slices.join(",")})"></div>
+          <div class="donut" data-total="${totalBookings}" style="background:${donutBg}"></div>
           <div class="legend">
-            ${bookingStatus.map(([n, v, c]) => `<div><i style="background:${c}"></i>${n}<b>${v}%</b></div>`).join("")}
+            ${statusDefs.map(([n, s, c]) => `<div><i style="background:${c}"></i>${n}<b>${byStatus(s)}</b></div>`).join("")}
           </div>
-        </div>
+        </div>`}
       </div>
     </section>
-
     <section class="grid-3">
       <div class="card">
         <h3>Room status</h3>
-        <p class="sub">Across all branches</p>
-        ${roomStatus.map(([n, v, c]) => `
+        <p class="sub">Across all branches, as of today</p>
+        ${roomMeters.length ? roomMeters.map(([n, v, c]) => `
           <div class="meter">
-            <div class="meter-top"><span>${n}</span><b>${v}%</b></div>
-            <div class="track"><div class="fill" style="width:${v}%; background:${c}"></div></div>
-          </div>`).join("")}
+            <div class="meter-top"><span>${n}</span><b>${v} (${pctOf(v, totalRooms)}%)</b></div>
+            <div class="track"><div class="fill" style="width:${pctOf(v, totalRooms)}%; background:${c}"></div></div>
+          </div>`).join("") : `<div class="empty">Unavailable (API error)</div>`}
+        <p class="footnote">“Allocated” means assigned to a pending or confirmed stay that includes today. The database does not record actual check-in/check-out, so “occupied” cannot be calculated.</p>
       </div>
-
       <div class="card">
         <h3>Recent bookings</h3>
-        <p class="sub">Latest reservations</p>
-        <div class="table-wrap" id="recent"></div>
+        <p class="sub">Latest five by booking ID</p>
+        <div class="table-wrap">${recentHTML}</div>
       </div>
     </section>`;
-
-  // Recent bookings: reuse a few columns from the Bookings sample data
-  const b = pages.bookings;
-  const pick = [0, 1, 5, 6];
-  $("recent").innerHTML = tableHTML(
-    pick.map((i) => b.cols[i]),
-    b.rows.slice(0, 5).map((r) => pick.map((i) => r[i]))
-  );
-
   countUp();
 }
 
@@ -295,387 +914,45 @@ function renderDashboard() {
 function countUp() {
   document.querySelectorAll("[data-count]").forEach((el) => {
     const target = Number(el.dataset.count);
-    const prefix = el.dataset.prefix;
-    const steps = 40;
+    const prefix = el.dataset.prefix || "";
+    const decimals = Number(el.dataset.decimals || 0);
+    const fmt = (v) => prefix + v.toLocaleString("en-IN", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+    const steps = 30;
     let n = 0;
     const timer = setInterval(() => {
       n++;
-      const value = Math.round((target * n) / steps);
-      el.textContent = prefix + value.toLocaleString("en-IN");
+      el.textContent = fmt(n >= steps ? target : (target * n) / steps);
       if (n >= steps) clearInterval(timer);
     }, 20);
   });
 }
 
-/* ---------- 5. Table pages (all other pages) ---------- */
-function renderTablePage(key) {
-  const page = pages[key];
-
-  $("view").innerHTML = `
-    <div class="page-head">
-      <label class="search">${icon("search")}<input id="search" type="text" placeholder="Search ${page.title.toLowerCase()}"></label>
-      <button class="btn gold" id="addBtn">${icon("plus")}Add ${page.title}</button>
-    </div>
-    <div class="card table-card" id="tableBox"></div>`;
-
-  const draw = (filter = "") => {
-    const text = filter.toLowerCase();
-    const rows = page.rows.filter((r) => r.join(" ").toLowerCase().includes(text));
-    $("tableBox").innerHTML = tableHTML(page.cols, rows);
-  };
-  draw();
-
-if (key === "customers") {
-    fetch(`${API_BASE}/customers`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load customers");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(customer => [
-                customer.customerId,
-                customer.fullName,
-                customer.email,
-                customer.phone,
-                "-",
-                new Date(customer.createdAt).toLocaleDateString("en-IN")
-            ]);
-
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Customer API error:", error);
-            toast("Could not load customers from database");
-        });
-}
-if (key === "hotels") {
-    fetch(`${API_BASE}/hotels`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load hotels");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(hotel => [
-                hotel.hotelId,
-                hotel.hotelName,
-                hotel.description,
-                "-",
-                "-",
-                "-"
-            ]);
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Hotels API error:", error);
-            toast("Could not load hotels from database");
-        });
-}
-if (key === "branches") {
-    fetch(`${API_BASE}/branches`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load branches");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(branch => [
-                branch.branchId,
-                branch.branchName,
-                branch.hotel?.hotelName || "-",
-                branch.city,
-                branch.address,
-                branch.phone
-            ]);
-
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Branches API error:", error);
-            toast("Could not load branches from database");
-        });
-}
-if (key === "rooms") {
-    fetch(`${API_BASE}/rooms`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load rooms");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(room => [
-                room.roomId,
-                room.roomNumber,
-                room.branch?.branchName || "-",
-                room.roomType?.typeName || "-",
-                room.roomType?.capacity || "-",
-                room.floor,
-                room.roomStatus
-            ]);
-
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Rooms API error:", error);
-            toast("Could not load rooms from database");
-        });
-}
-if (key === "roomTypes") {
-    fetch(`${API_BASE}/room-types`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load room types");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(type => [
-                type.roomTypeId,
-                type.typeName,
-                type.capacity,
-                type.description,
-                "-"
-            ]);
-
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Room Types API error:", error);
-            toast("Could not load room types from database");
-        });
-}
-if (key === "bookings") {
-    fetch(`${API_BASE}/bookings`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load bookings");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(booking => [
-                booking.bookingId,
-                booking.customer?.fullName || "-",
-                booking.branch?.branchName || "-",
-                booking.checkInDate,
-                booking.checkOutDate,
-                booking.bookingStatus
-            ]);
-
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Bookings API error:", error);
-            toast("Could not load bookings from database");
-        });
-}
-if (key === "allocations") {
-    fetch(`${API_BASE}/booking-rooms`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load room allocations");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(allocation => [
-                allocation.id?.bookingId,
-                allocation.booking?.customer?.fullName || "-",
-                allocation.booking?.branch?.branchName || "-",
-                allocation.room?.roomNumber || "-",
-                allocation.room?.roomType?.typeName || "-",
-                allocation.room?.floor ?? "-",
-                `₹${allocation.agreedRatePerNight}`
-            ]);
-
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Room Allocations API error:", error);
-            toast("Could not load room allocations from database");
-        });
-}
-if (key === "payments") {
-    fetch(`${API_BASE}/payments`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load payments");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(payment => [
-                payment.paymentId,
-                `#${payment.booking?.bookingId || "-"}`,
-                payment.paymentMethod || "-",
-                `₹${payment.amount}`,
-                payment.paymentDate
-                    ? new Date(payment.paymentDate).toLocaleDateString("en-IN")
-                    : "-",
-                payment.paymentStatus || "-"
-            ]);
-
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Payments API error:", error);
-            toast("Could not load payments from database");
-        });
-}
-if (key === "employees") {
-    fetch(`${API_BASE}/employees`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load employees");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(employee => [
-                employee.employeeId,
-                employee.fullName,
-                employee.role,
-                employee.branch?.branchName || "-",
-                employee.phone || "-",
-                employee.employeeStatus || "-"
-            ]);
-
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Employees API error:", error);
-            toast("Could not load employees from database");
-        });
-}
-if (key === "services") {
-    fetch(`${API_BASE}/services`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load services");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(service => [
-                service.serviceId,
-                service.serviceName,
-                service.category || "-",
-                `₹${service.price}`,
-                service.isAvailable ? "Available" : "Unavailable"
-            ]);
-
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Services API error:", error);
-            toast("Could not load services from database");
-        });
-}
-if (key === "bookingServices") {
-    fetch(`${API_BASE}/booking-services`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load booking services");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(item => [
-                item.id?.bookingId || item.booking?.bookingId || "-",
-                item.booking?.customer?.fullName || "-",
-                item.service?.serviceName || "-",
-                item.quantity || 1,
-                `₹${item.totalPrice || item.service?.price || 0}`,
-                item.status || "-"
-            ]);
-
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Booking Services API error:", error);
-            toast("Could not load booking services from database");
-        });
-}
-if (key === "reviews") {
-    fetch(`${API_BASE}/reviews`)
-        .then(response => {
-            if (!response.ok) {
-                throw new Error("Failed to load reviews");
-            }
-            return response.json();
-        })
-        .then(data => {
-            page.rows = data.map(review => [
-                review.reviewId,
-                review.customer?.fullName || "-",
-                review.hotel?.hotelName || "-",
-                review.rating ? "★".repeat(review.rating) : "-",
-                review.comment || "-",
-                review.reviewDate
-                    ? new Date(review.reviewDate).toLocaleDateString("en-IN")
-                    : "-"
-            ]);
-
-            draw($("search").value);
-        })
-        .catch(error => {
-            console.error("Reviews API error:", error);
-            toast("Could not load reviews from database");
-        });
-}
-}
-
-if ($("addBtn")) {
-    $("addBtn").addEventListener("click", () => openForm(key, draw));
-}
-
-// "Add" pop-up: builds one input for each column (except ID)
-function openForm(key, redraw) {
-  const page = pages[key];
-  const fields = page.cols.slice(1);
-  $("modal").innerHTML = `
-    <div class="modal-box">
-      <h3>Add ${page.title}</h3>
-      ${fields.map((c, i) => `<div class="field"><label>${c}</label><input data-i="${i}" required></div>`).join("")}
-      <div class="modal-actions">
-        <button class="btn" id="cancel">Cancel</button>
-        <button class="btn gold" id="save" style="margin-left:0">Save</button>
-      </div>
-    </div>`;
-  $("modal").classList.add("show");
-
-  $("cancel").onclick = closeModal;
-  $("save").onclick = () => {
-    const values = [...document.querySelectorAll(".field input")].map((i) => i.value.trim() || "-");
-    page.rows.push([page.rows.length + 1, ...values]); // only saved in the browser for now
-    closeModal();
-    redraw();
-    toast(`${page.title} added (sample data only)`);
-  };
-}
-function closeModal() { $("modal").classList.remove("show"); }
-$("modal").addEventListener("click", (e) => { if (e.target.id === "modal") closeModal(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
-
-/* ---------- 6. Sidebar and navigation ---------- */
-$("nav").innerHTML = Object.entries(pages)
-  .map(([key, p]) => `<a href="#${key}" data-key="${key}">${icon(p.icon)}<span class="label">${p.title}</span></a>`)
+/* ---------- 10. Sidebar and navigation ---------- */
+$("nav").innerHTML = Object.entries(modules)
+  .map(([key, p]) => `<a href="#${key}" data-key="${key}">${icon(p.icon)}<span class="label">${esc(p.title)}</span></a>`)
   .join("");
 
 function showPage() {
-  const key = location.hash.slice(1) in pages ? location.hash.slice(1) : "dashboard";
+  const key = location.hash.slice(1) in modules ? location.hash.slice(1) : "dashboard";
+  const token = ++navToken;
+  closeModal();
   document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("active", a.dataset.key === key));
-  $("pageTitle").textContent = pages[key].title;
-  key === "dashboard" ? renderDashboard() : renderTablePage(key);
+  $("pageTitle").textContent = modules[key].title;
+  const top = document.querySelector(".top-search input");
+  if (top) top.value = "";
+  if (key === "dashboard") renderDashboard(token);
+  else renderTablePage(key);
   $("app").classList.remove("open"); // close the menu on mobile
   window.scrollTo(0, 0);
 }
 window.addEventListener("hashchange", showPage);
+
+// The top search box filters the table on the current page
+const topSearchInput = document.querySelector(".top-search input");
+if (topSearchInput) {
+  topSearchInput.placeholder = "Search this page";
+  topSearchInput.addEventListener("input", (e) => setQuery(e.target.value));
+}
 
 // Collapse the sidebar on desktop, slide it in on mobile
 $("toggle").addEventListener("click", () => {

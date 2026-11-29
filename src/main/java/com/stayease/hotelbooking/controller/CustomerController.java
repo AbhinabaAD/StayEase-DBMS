@@ -1,11 +1,9 @@
-
 package com.stayease.hotelbooking.controller;
 
 import com.stayease.hotelbooking.entity.Customer;
 import com.stayease.hotelbooking.service.CustomerService;
-
 import jakarta.validation.Valid;
-
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.http.ResponseEntity;
 
@@ -38,8 +36,8 @@ public class CustomerController {
 
     // Add a customer
     @PostMapping
-    public Customer createCustomer(@Valid @RequestBody Customer customer) {
-        return customerService.saveCustomer(customer);
+    public ResponseEntity<Customer> createCustomer(@Valid @RequestBody Customer customer) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(customerService.saveCustomer(customer));
     }
 
     // Update a customer

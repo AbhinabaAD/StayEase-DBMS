@@ -1,10 +1,9 @@
-
 package com.stayease.hotelbooking.entity;
 
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.PositiveOrZero;
 import jakarta.validation.constraints.Size;
-
 import jakarta.persistence.*;
 
 @Entity
@@ -16,6 +15,7 @@ public class Room {
     @Column(name = "RoomID")
     private Integer roomId;
 
+    @NotNull(message = "Hotel branch is required")
     @ManyToOne
     @JoinColumn(name = "BranchID", nullable = false)
     private HotelBranch branch;
@@ -25,6 +25,7 @@ public class Room {
     @Column(name = "RoomNumber")
     private String roomNumber;
 
+    @NotNull(message = "Room type is required")
     @ManyToOne
     @JoinColumn(name = "RoomTypeID", nullable = false)
     private RoomType roomType;

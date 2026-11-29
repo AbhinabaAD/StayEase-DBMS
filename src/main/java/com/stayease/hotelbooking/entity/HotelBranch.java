@@ -1,8 +1,8 @@
-
 package com.stayease.hotelbooking.entity;
 
 import jakarta.persistence.*;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 
 @Entity
@@ -14,6 +14,7 @@ public class HotelBranch {
     @Column(name = "BranchID")
     private Integer branchId;
 
+    @NotNull(message = "Hotel is required")
     @ManyToOne
     @JoinColumn(name = "HotelID", nullable = false)
     private Hotel hotel;
@@ -23,9 +24,13 @@ public class HotelBranch {
     @Column(name = "BranchName")
     private String branchName;
 
+    @NotBlank(message = "Address is required")
+    @Size(max = 255, message = "Address cannot exceed 255 characters")
     @Column(name = "Address")
     private String address;
 
+    @NotBlank(message = "City is required")
+    @Size(max = 100, message = "City cannot exceed 100 characters")
     @Column(name = "City")
     private String city;
 
@@ -44,6 +49,7 @@ public class HotelBranch {
     @Column(name = "Country")
     private String country;
 
+    @Size(max = 20, message = "Phone cannot exceed 20 characters")
     @Column(name = "Phone")
     private String phone;
 

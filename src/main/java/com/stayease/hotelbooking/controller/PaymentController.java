@@ -1,12 +1,10 @@
-
 package com.stayease.hotelbooking.controller;
 
 import com.stayease.hotelbooking.entity.Payment;
 import com.stayease.hotelbooking.service.PaymentService;
-
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.http.ResponseEntity;
-
 import jakarta.validation.Valid;
 
 import java.util.List;
@@ -50,8 +48,13 @@ public class PaymentController {
     }
 
     @PostMapping
-    public Payment createPayment(@Valid @RequestBody Payment payment) {
-        return paymentService.savePayment(payment);
+    public ResponseEntity<Payment> createPayment(@Valid @RequestBody Payment payment) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(paymentService.savePayment(payment));
+    }
+
+    @PutMapping("/{id}")
+    public Payment updatePayment(@PathVariable Integer id, @Valid @RequestBody Payment payment) {
+        return paymentService.updatePayment(id, payment);
     }
 
     @DeleteMapping("/{id}")

@@ -2,9 +2,9 @@ package com.stayease.hotelbooking.controller;
 
 import com.stayease.hotelbooking.entity.Review;
 import com.stayease.hotelbooking.service.ReviewService;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
-
 import jakarta.validation.Valid;
 
 import java.util.List;
@@ -39,8 +39,13 @@ public class ReviewController {
     }
 
     @PostMapping
-    public Review createReview(@Valid @RequestBody Review review) {
-        return reviewService.saveReview(review);
+    public ResponseEntity<Review> createReview(@Valid @RequestBody Review review) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(reviewService.saveReview(review));
+    }
+
+    @PutMapping("/{id}")
+    public Review updateReview(@PathVariable Integer id, @Valid @RequestBody Review review) {
+        return reviewService.updateReview(id, review);
     }
 
     @DeleteMapping("/{id}")

@@ -1,15 +1,11 @@
-
 package com.stayease.hotelbooking.controller;
 
 import com.stayease.hotelbooking.entity.Room;
 import com.stayease.hotelbooking.service.RoomService;
-
 import jakarta.validation.Valid;
-
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.http.ResponseEntity;
-
-import jakarta.validation.Valid;
 
 import java.util.List;
 
@@ -52,8 +48,13 @@ public class RoomController {
     }
 
     @PostMapping
-    public Room createRoom(@Valid @RequestBody Room room) {
-        return roomService.saveRoom(room);
+    public ResponseEntity<Room> createRoom(@Valid @RequestBody Room room) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(roomService.saveRoom(room));
+    }
+
+    @PutMapping("/{id}")
+    public Room updateRoom(@PathVariable Integer id, @Valid @RequestBody Room room) {
+        return roomService.updateRoom(id, room);
     }
 
     @DeleteMapping("/{id}")

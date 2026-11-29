@@ -1,12 +1,10 @@
-
 package com.stayease.hotelbooking.controller;
 
 import com.stayease.hotelbooking.entity.HotelBranch;
 import com.stayease.hotelbooking.service.HotelBranchService;
-
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.http.ResponseEntity;
-
 import jakarta.validation.Valid;
 
 import java.util.List;
@@ -45,8 +43,13 @@ public class HotelBranchController {
     }
 
     @PostMapping
-    public HotelBranch createBranch(@Valid @RequestBody HotelBranch branch) {
-        return branchService.saveBranch(branch);
+    public ResponseEntity<HotelBranch> createBranch(@Valid @RequestBody HotelBranch branch) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(branchService.saveBranch(branch));
+    }
+
+    @PutMapping("/{id}")
+    public HotelBranch updateBranch(@PathVariable Integer id, @Valid @RequestBody HotelBranch branch) {
+        return branchService.updateBranch(id, branch);
     }
 
     @DeleteMapping("/{id}")
