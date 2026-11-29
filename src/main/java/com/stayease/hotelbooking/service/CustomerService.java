@@ -29,6 +29,16 @@ public class CustomerService {
         return customerRepository.save(customer);
     }
 
+    public Optional<Customer> updateCustomer(Integer id, Customer updatedCustomer) {
+        return customerRepository.findById(id).map(existingCustomer -> {
+            existingCustomer.setFullName(updatedCustomer.getFullName());
+            existingCustomer.setEmail(updatedCustomer.getEmail());
+            existingCustomer.setPhone(updatedCustomer.getPhone());
+
+            return customerRepository.save(existingCustomer);
+        });
+    }
+
     public void deleteCustomer(Integer id) {
         customerRepository.deleteById(id);
     }

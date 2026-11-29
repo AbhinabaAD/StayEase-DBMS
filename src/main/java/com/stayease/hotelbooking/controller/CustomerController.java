@@ -42,6 +42,17 @@ public class CustomerController {
         return customerService.saveCustomer(customer);
     }
 
+    // Update a customer
+    @PutMapping("/{id}")
+    public ResponseEntity<Customer> updateCustomer(
+            @PathVariable Integer id,
+            @Valid @RequestBody Customer customer) {
+
+        return customerService.updateCustomer(id, customer)
+                .map(ResponseEntity::ok)
+                .orElse(ResponseEntity.notFound().build());
+    }
+
     // Delete a customer
     @DeleteMapping("/{id}")
     public ResponseEntity<Void> deleteCustomer(@PathVariable Integer id) {
